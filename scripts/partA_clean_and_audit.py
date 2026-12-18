@@ -144,26 +144,38 @@ ci = (xbar - 1.96 * s / np.sqrt(n), xbar + 1.96 * s / np.sqrt(n))
 print(f"95% CI of mean delivery time: {ci[0]:.3f} to {ci[1]:.3f} (mean {xbar:.3f}, n {n})")
 
 # ================================================================== write the report
-rep.p("All figures below are produced by `scripts/partA_clean_and_audit.py` "
-      "(run: `PYTHONPATH=. python scripts/partA_clean_and_audit.py`). Generator self-report reproduced exactly: "
-      "12,400 raw rows, 12,000 unique order_id, 400 exact duplicates, clean cancel rate 0.0653.")
+rep.p("Every number in this report comes from `scripts/partA_clean_and_audit.py` "
+      "(run it with `PYTHONPATH=. python scripts/partA_clean_and_audit.py`). My run of the generator printed the same figures as the brief: "
+      "12,400 raw rows, 12,000 unique order IDs, 400 exact duplicates and a cancellation rate of 0.0653 before the dirt was added.")
+rep.p("The goal of this part is simple: turn the messy `orders.csv` into clean, trustworthy data that every later part can rely on, "
+      "and answer a few first business questions with proper statistical tests.")
 rep.h("1. Cleaning-step log")
-rep.p("Missing cells = total missing values across `distance_km`, `prep_time_min`, `rider_load` and `weather`. "
-      "Rows 5-6 cover the training and test sets together (after the split).")
+rep.p("I cleaned the data in four steps and counted the rows and the missing cells after each one. "
+      "'Missing cells' means the total number of empty values in `distance_km`, `prep_time_min`, `rider_load` and `weather`. "
+      "Rows 5 and 6 are added after the train/test split and count both sets together.")
 rep.table(log_df)
-rep.p(f"Cleaned row count: **{len(clean):,}**. Step 1 removes the {dq_dup} exact duplicates; step 2 raises the missing count by "
-      f"{log[2]['missing_cells'] - log[1]['missing_cells']} because the text `NA` in `weather` becomes a real missing value; "
-      f"step 3 changes types only; step 4 removes {log[3]['rows'] - log[4]['rows']} impossible rows "
-      f"(their {log[3]['missing_cells'] - log[4]['missing_cells']} missing cells go with them). `order_value_inr` and `items` are not altered, so the extreme baskets survive for Part C.")
-rep.p("Timestamp parsing: the year-first strings are parsed with `%Y-%m-%d %H:%M` and the day-first strings with "
-      "`%d/%m/%Y %H:%M`, each subset with its own explicit format, so no day/month swap can happen.")
+rep.p(f"After cleaning I am left with **{len(clean):,}** orders. Here is what each step did:")
+rep.p(f"- **Step 1** threw away the {dq_dup} rows that were exact copies of another row.\n"
+      f"- **Step 2** tidied the text. The missing count goes *up* by {log[2]['missing_cells'] - log[1]['missing_cells']} here, which looks odd at first, "
+      "but it is correct: the word `NA` in the weather column was really a missing value written as text, and now it is treated as one.\n"
+      "- **Step 3** only fixed data types (dates and rupee amounts), so the counts do not change.\n"
+      f"- **Step 4** removed {log[3]['rows'] - log[4]['rows']} orders that cannot exist (zero items or a negative distance); "
+      f"{log[3]['missing_cells'] - log[4]['missing_cells']} missing cells left with them.")
+rep.p("I deliberately did not touch `order_value_inr` or `items`, because the very large baskets are exactly what Part C has to find.")
+rep.p("The dates needed extra care. The file mixes two formats (`2026-03-05 19:20` and `05/03/2026 19:20`). If pandas guesses the format, "
+      "it can silently swap day and month for dates like 05/03. So I split the column by format and parsed each part with its own explicit "
+      "format string (`%Y-%m-%d %H:%M` and `%d/%m/%Y %H:%M`). That way no date can be read wrongly.")
 rep.h("2. Assertion checks (all pass)")
-rep.p("No duplicate rows; `city` has exactly Bengaluru, Mumbai, Delhi, Hyderabad, Pune; `items >= 1`; `distance_km > 0` wherever present; "
-      "every `order_ts` parsed and inside 2026-01-01 00:00 to 2026-04-30 23:59; `order_value_inr` numeric.")
+rep.p("After cleaning, the script checks the result with plain `assert` statements, so it stops loudly if anything is wrong. All of them pass:")
+rep.p("- no duplicate rows are left;\n- `city` has exactly five values: Bengaluru, Mumbai, Delhi, Hyderabad and Pune;\n"
+      "- every order has at least one item, and every known distance is positive;\n"
+      "- every timestamp was parsed and falls between 2026-01-01 00:00 and 2026-04-30 23:59;\n- `order_value_inr` is numeric.")
 rep.h("3. Split, outlier flag and imputation (training-only statistics)")
-rep.p(f"Stratified 80/20 split on `cancelled`, seed 42: train **{len(train):,}** rows (cancel rate {train.cancelled.mean():.4f}), "
-      f"test **{len(test):,}** rows (cancel rate {test.cancelled.mean():.4f}). The split is done *before* any statistic is computed; "
-      "the test set is never used for a fence, median, mode, skewness or test statistic.")
+rep.p(f"I split the clean data 80/20 into training (**{len(train):,}** rows) and test (**{len(test):,}** rows), stratified on `cancelled` with seed 42. "
+      f"Stratifying keeps the cancellation rate almost identical in both sets ({train.cancelled.mean():.4f} vs {test.cancelled.mean():.4f}), "
+      "which matters because cancellations are rare.")
+rep.p("I did the split *before* computing anything else. Every fence, median, mode, skewness value and test statistic below comes from the "
+      "training set only. The test set stays untouched until the final model scores in Part B, so it gives an honest picture of new data.")
 rep.table(pd.DataFrame([{"item": "IQR fences learned on train (order_value_inr)",
                          "value": f"Q1={fences['q1']:.1f}, Q3={fences['q3']:.1f}, IQR={fences['iqr']:.1f}, lower={fences['lower']:.1f}, upper={fences['upper']:.1f}"},
                         {"item": "rows flagged is_value_outlier = 1 (train)", "value": f"{n_out_tr}"},
@@ -172,31 +184,37 @@ rep.table(pd.DataFrame([{"item": "IQR fences learned on train (order_value_inr)"
                         {"item": "imputation mode for weather (train)", "value": imp["weather_mode"]},
                         {"item": "missing cells before imputation (train / test)", "value": f"{miss_before[0]} / {miss_before[1]}"},
                         {"item": "missing cells after imputation (train / test)", "value": "0 / 0"}]))
-rep.p("Flagged rows are kept (not removed or capped). `data/train.csv` and `data/test.csv` keep their missing values so that the "
-      "Part B pipelines impute inside cross-validation; `data/*_imputed.csv` are used for the statistics below and for Part C.")
+rep.p("The outlier rows are only *flagged*, not removed or capped, because Part C needs them. I saved two versions of each set: "
+      "`train.csv`/`test.csv` still have their gaps, so the Part B pipelines can fill them inside cross-validation, while "
+      "`train_imputed.csv`/`test_imputed.csv` are already filled and are used for the statistics below and for Part C.")
 rep.h("4. Merge and grouped tables (imputed training set)")
-rep.p("Left joins on `restaurant_id` (indicator `_merge_restaurant`) and `customer_id` (indicator `_merge_customer`); `customers.city` "
-      f"is dropped before merging. Rows with `left_only`: restaurant **0**, customer **0** (merged rows = {len(m):,}).")
+rep.p("I joined the imputed training orders to the restaurant and customer files with left joins, using the named indicators "
+      "`_merge_restaurant` and `_merge_customer`. I dropped the city column from the customer file first, so I would not end up with two city columns. "
+      f"Every order found its restaurant and its customer (0 `left_only` rows in both joins; {len(m):,} rows after merging).")
+rep.p("Mean delivery time, order count and cancellation rate by city and weather:")
 rep.table(by_cw.reset_index(), nd=3)
 rep.p("Percentage of orders with `delivery_time_min` above 60, by city:")
 rep.table(pd.DataFrame({"city": CITIES, "pct_above_60_pandas": pct60_pd.values, "pct_above_60_numpy": pct60_np}), nd=4)
 rep.h("5. NumPy exercise")
-rep.p("Boolean masks `city == c` (n x 5) and `weather == w` (n x 3) are combined with matrix products "
-      "(`(city_mask * eta).T @ weather_mask` gives the sums, `city_mask.T @ weather_mask` the counts) - no loop over rows.")
+rep.p("To show the same tables can be built with plain NumPy, I turned city and weather into True/False masks (one column per city, one per weather type). "
+      "Multiplying these masks as matrices gives the sum of delivery times and the number of orders for every city-weather pair at once, "
+      "so no loop over rows is needed. Mean = sum / count:")
 rep.table(pd.DataFrame(mean_np, index=CITIES, columns=WEATHERS).reset_index().rename(columns={"index": "city"}), nd=3)
-rep.p(f"Maximum absolute difference against pandas: per-city percentage **{diff_pct:.2e}**, 5x3 matrix **{diff_mat:.2e}** (both < 1e-6, asserted).")
+rep.p(f"The NumPy and pandas results agree almost perfectly. The biggest difference is **{diff_pct:.2e}** for the per-city percentages and "
+      f"**{diff_mat:.2e}** for the 5x3 matrix, far below the required 1e-6 (checked with an assert).")
 rep.h("6. Exploratory analysis (training set)")
 rep.p("Skewness before and after a `log1p` transform:")
 rep.table(skew_df)
-rep.p(f"`order_value_inr` is strongly right-skewed ({skew_df.skew_raw[1]:.2f}) because of the injected very large baskets; the log transform "
-      f"pulls it to {skew_df.skew_log1p[1]:.2f}. `delivery_time_min` is only mildly right-skewed ({skew_df.skew_raw[0]:.2f}); the log "
-      f"brings it to {skew_df.skew_log1p[0]:.2f}. Because the skew is mild and the business metric is RMSE in minutes, the ETA model keeps the raw target.")
+rep.p(f"Order value is very lopsided (skewness {skew_df.skew_raw[1]:.2f}). Most baskets are a few hundred rupees, but a handful of huge orders "
+      f"stretch the right tail. Taking the log brings it down to {skew_df.skew_log1p[1]:.2f}. Delivery time is only a little skewed "
+      f"({skew_df.skew_raw[0]:.2f}, and {skew_df.skew_log1p[0]:.2f} after the log). Since the skew is small and the business wants errors in minutes, "
+      "I kept delivery time on its normal scale for the ETA model.")
 rep.p("Three features most correlated with `delivery_time_min` (Pearson r, merged training set):")
 rep.table(top3_df)
-rep.p(f"`{top3.index[0]}` dominates (travel time grows with distance); `{top3.index[1]}` and `{top3.index[2]}` follow. "
-      "`avg_prep_min` (restaurant-level average) is correlated because it drives the order-level preparation time.")
-rep.p("Data-quality table (counts measured on the raw file after removing the exact duplicates; the duplicates themselves, "
-      f"{dq_dup} rows, are a consistency/uniqueness defect fixed by step 1):")
+rep.p(f"No surprise here: `{top3.index[0]}` is by far the strongest, because longer trips simply take longer. `{top3.index[1]}` and `{top3.index[2]}` come next. "
+      "These two are related: a restaurant's usual prep time (`avg_prep_min`) largely decides how long each of its orders spends in the kitchen.")
+rep.p("Data-quality summary. I counted each problem on the raw file after removing duplicates, so no row is counted twice. "
+      f"The {dq_dup} duplicates themselves were a separate problem, fixed in step 1.")
 rep.table(dq)
 rep.h("7. Hypothesis tests (imputed training set, alpha = 0.05)")
 rep.h("Test 1 - clear vs rain delivery time", 3)
@@ -236,13 +254,15 @@ rep.table(pd.DataFrame([
     {"item": "Decision", "value": ("Reject H0: cancellation rates differ by payment mode (cash on delivery stands out), so payment mode is a useful risk signal." if p_chi < ALPHA
                                    else "Do not reject H0: no evidence of association.")},
 ]))
-rep.p("Association is not causation: customers who choose cash on delivery may differ in other ways (order size, distance, "
-      "commitment), and this observational table cannot separate the payment method from those confounders.")
+rep.p("A word of caution: this shows that payment mode and cancellation are *linked*, not that cash on delivery *causes* cancellations. "
+      "People who pick COD may differ in other ways (bigger orders, longer distances, less commitment to the order), "
+      "and a table like this cannot separate those effects.")
 rep.h("Test 4 - 95% confidence interval of mean delivery time", 3)
 rep.p(f"x-bar = {xbar:.3f} min, s = {s:.3f}, n = {n:,}; CI = x-bar +/- 1.96 s / sqrt(n) = **[{ci[0]:.3f}, {ci[1]:.3f}] minutes**.")
-rep.p("Interpretation: if we repeated this sampling many times, about 95% of intervals built this way would contain the true mean "
-      "delivery time; it is *not* a 95% probability statement about this one interval, and it says nothing about the spread of individual orders.")
-rep.p("Type I error for test 1: concluding that rain changes delivery time when in reality it does not (we would add an unnecessary weather "
-      "buffer to ETAs). Type II error for test 1: concluding there is no rain effect when there really is one (rainy-day ETAs would be systematically too optimistic).")
+rep.p("How to read this: if I drew many samples and built an interval this way each time, about 95% of those intervals would contain the true average "
+      "delivery time. It does not mean there is a 95% chance the true mean is inside this particular interval. It is also about the *average*: "
+      "single orders vary much more widely than this narrow range.")
+rep.p("Type I error for test 1: deciding that rain slows deliveries when it actually does not. We would then pad rainy-day ETAs for no reason.")
+rep.p("Type II error for test 1: deciding rain makes no difference when it really does. Rainy-day ETAs would then be too optimistic and customers would be let down.")
 rep.save()
 print("PART A DONE - cleaned rows:", len(clean))
