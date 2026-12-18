@@ -222,48 +222,59 @@ with open("models/eta_meta.json", "w") as f:
                "test_rmse": t_rmse, "baseline_rmse": baseline_rmse, "params": json.loads(best["params_json"])}, f, indent=1)
 
 # ================================================================ report
-rep.p("Produced by `PYTHONPATH=. python scripts/partB_eta.py`. Data: `data/train.csv` (9,568 rows) and `data/test.csv` (2,392 rows) from Part A. "
-      "Protocol: every choice (k, penalties, hyper-parameters, model family) is made with 5-fold CV on the training set (KFold, shuffle, seed 42) "
-      "or the single ETA validation split; the test set is scored once for the chosen model.")
+rep.p("Every number here comes from `PYTHONPATH=. python scripts/partB_eta.py`, using the Part A split: `data/train.csv` (9,568 orders) "
+      "and `data/test.csv` (2,392 orders).")
+rep.p("One rule runs through the whole stage. Every decision (which k, which penalty, which settings, which model) is made with 5-fold "
+      "cross-validation on the training set or on one fixed validation split carved out of it. The test set is opened only once, at the very end, "
+      "to score the single model I picked. That keeps the final number honest.")
 rep.h("1. Problem framing")
+rep.p("The business wants to \"show customers a delivery time they can trust\". In ML terms that is a regression problem: for each order, "
+      "predict `delivery_time_min` at the moment the customer checks out.")
 rep.table(pd.DataFrame([
     {"item": "Business brief", "value": "Show customers a delivery time they can trust"},
     {"item": "ML problem", "value": "Supervised regression: predict `delivery_time_min` (minutes from order to delivery) for each order at checkout"},
-    {"item": "Success metric", "value": "RMSE in minutes (penalises large misses, which hurt trust most); MAE and R-squared reported alongside"},
+    {"item": "Success metric", "value": "RMSE in minutes (punishes big misses more, and big misses are what destroy trust); MAE and R-squared shown too"},
     {"item": "Baseline", "value": f"predict the training-set mean ({y_tr.mean():.2f} min) for every order"},
     {"item": "Baseline test RMSE (reporting figure)", "value": f"{baseline_rmse:.3f} min"},
     {"item": "Success criterion", "value": f"final test RMSE <= 70% of baseline, i.e. <= {target_rmse:.3f} min (a 30% reduction)"},
     {"item": "Result (FINAL row of experiment log)", "value": f"test RMSE {t_rmse:.3f} min = {100 * improve:.1f}% below baseline -> **{'MEETS' if improve >= 0.30 else 'DOES NOT MEET'}** the target"},
 ]))
+rep.p(f"So the bar was to get under {target_rmse:.2f} minutes, and the final model reaches {t_rmse:.2f}. That is well past the target.")
 rep.h("2. Features, pipeline and leakage register")
-rep.p("`src/features.py::build_features(df, freq_counts)` (a) left-joins `restaurants.csv` (cuisine, rating, avg_prep_min, price_tier); "
-      "(b) extracts the hour and `is_peak` (19-21 inclusive) from `order_ts`; (c) encodes the hour as `hour_sin`, `hour_cos`; "
-      "(d) frequency-encodes `restaurant_id` as `rest_freq` by looking it up in `freq_counts` (absent id -> 0); "
-      "(e) adds the interaction `distance_x_rain = distance_km x 1[rain or heavy_rain]` and the binned `distance_band` (0-2, 2-5, 5-10, 10+ km).")
-rep.p("It is the first step of every saved pipeline as `FunctionTransformer(build_features, kw_args={'freq_counts': freq_counts})`, followed by a "
-      "`ColumnTransformer` (median imputation + `StandardScaler` for numeric; most-frequent imputation + `OneHotEncoder(handle_unknown='ignore')` for "
-      "categorical; `drop='first'` for linear/Ridge/Lasso/ElasticNet, full one-hot for trees and kNN). All statistics are learned inside `fit`, i.e. on "
-      "training folds only. `freq_counts` is computed once from the whole training set: it uses no target, so it cannot leak the label, and it is frozen "
-      "inside the pickled pipeline so serving never recomputes it from request data.")
-rep.p(f"Full-rank check (linear family): `np.linalg.matrix_rank(column_stack([ones, X]))` = **{rank}**, `X.shape[1] + 1` = **{Xd.shape[1] + 1}** -> full column rank.")
-rep.p("Leakage register (columns of `orders.csv` that are not model inputs):")
+rep.p("All feature engineering lives in one function, `build_features(df, freq_counts)` in `src/features.py`. It:")
+rep.p("- **(a)** joins each order to its restaurant (cuisine, rating, average prep time, price tier);\n"
+      "- **(b)** pulls the hour out of the timestamp and adds an `is_peak` flag for 19:00-21:59;\n"
+      "- **(c)** turns the hour into `hour_sin` and `hour_cos`, so the model knows 23:00 and 00:00 are neighbours, not 23 hours apart;\n"
+      "- **(d)** adds `rest_freq`, how many training orders that restaurant had (0 for a restaurant never seen in training);\n"
+      "- **(e)** adds `distance_x_rain` (distance multiplied by a rain flag, because rain hurts long trips more) and `distance_band` (0-2, 2-5, 5-10, 10+ km).")
+rep.p("This function is the **first step of every saved pipeline**, wrapped as `FunctionTransformer(build_features, kw_args={'freq_counts': freq_counts})`. "
+      "After it comes the usual preprocessing: fill gaps with the median (numbers) or the most common value (categories), scale the numbers, and one-hot "
+      "encode the categories, ignoring categories never seen before. Linear models use `drop='first'` so the dummy columns are not redundant; tree models and kNN keep all of them.")
+rep.p("Why this design matters: every statistic (medians, scaling, categories) is learned only when the pipeline is fitted, so only from training data. "
+      "The restaurant counts are computed once from the training set. They contain no information about the target, so they cannot leak it, and they are saved "
+      "*inside* the pipeline file, so the live API uses exactly the same counts instead of recomputing them from incoming requests.")
+rep.p(f"Rank check for the linear models: the design matrix plus an intercept has rank **{rank}**, and it has **{Xd.shape[1] + 1}** columns, so it has full column rank "
+      "and every coefficient can be estimated uniquely.")
+rep.p("Leakage register. These columns of `orders.csv` are **not** used as model inputs, and here is why:")
 rep.table(pd.DataFrame([
-    {"column": "order_id", "decision": "excluded", "reason": "identifier; carries no causal information, would let a model memorise rows"},
-    {"column": "customer_id", "decision": "excluded", "reason": "identifier (personal data); high-cardinality, no generalisation"},
+    {"column": "order_id", "decision": "excluded", "reason": "just an identifier; it would only let the model memorise rows"},
+    {"column": "customer_id", "decision": "excluded", "reason": "identifier and personal data; too many unique values to generalise"},
     {"column": "restaurant_id", "decision": "transformed", "reason": "used only through the joined restaurant attributes and the training frequency count"},
-    {"column": "delivery_time_min", "decision": "excluded (target)", "reason": "the quantity being predicted"},
-    {"column": "cancelled", "decision": "excluded", "reason": "outcome recorded after the order; unknown when the ETA is shown"},
-    {"column": "refund_issued", "decision": "excluded", "reason": "recorded after the outcome (equals 1 for every cancellation) - pure leakage"},
-    {"column": "prep_time_min", "decision": "excluded", "reason": "the actual kitchen time is only measured once the food is ready, i.e. after the estimate is shown; the restaurant's historical `avg_prep_min` is used instead"},
-    {"column": "rider_load", "decision": "kept", "reason": "number of orders already assigned to the rider is known to the dispatch system at checkout"},
-    {"column": "is_value_outlier", "decision": "excluded", "reason": "Part A audit flag, a deterministic function of order_value_inr; not part of a live request"},
+    {"column": "delivery_time_min", "decision": "excluded (target)", "reason": "this is what we are predicting"},
+    {"column": "cancelled", "decision": "excluded", "reason": "an outcome recorded after the order; unknown when the ETA is shown"},
+    {"column": "refund_issued", "decision": "excluded", "reason": "recorded after the outcome (it is 1 for every cancellation), so pure leakage"},
+    {"column": "prep_time_min", "decision": "excluded", "reason": "the real kitchen time is only known once the food is ready, i.e. after the ETA is shown; I use the restaurant's usual `avg_prep_min` instead"},
+    {"column": "rider_load", "decision": "kept", "reason": "the dispatch system already knows how many orders the rider has when the customer checks out"},
+    {"column": "is_value_outlier", "decision": "excluded", "reason": "my own Part A audit flag; a live order would not have it"},
 ]))
+rep.p("The `prep_time_min` decision costs some accuracy, because it is a strong predictor. But using it would mean the model relies on information it cannot have at checkout. "
+      "It would look great offline and then fail in production.")
 rep.h("3. Linear regression and k-nearest neighbours")
-rep.p("Mean 5-fold CV RMSE for every odd k (exhaustive grid search, features scaled):")
+rep.p("For kNN I tried every odd k from 3 to 31 with 5-fold cross-validation (features scaled first, because kNN works with distances):")
 rep.table(knn_table)
-rep.p(f"Chosen k = **{best_k}** (lowest mean CV RMSE).")
-rep.p("Three largest linear-regression coefficients (numeric features are standardised, so a numeric coefficient is minutes per one standard "
-      "deviation; a dummy coefficient is the difference in minutes from the dropped baseline category):")
+rep.p(f"k = **{best_k}** gives the lowest average error. Smaller k overreacts to noisy neighbours; larger k smooths away real differences.")
+rep.p("The three biggest linear-regression coefficients are below. Numeric features are scaled, so their coefficient means 'minutes per one standard deviation'. "
+      "For a category, the coefficient is the extra minutes compared with the dropped baseline category, not an absolute effect.")
 base_cat = {"city": "Bengaluru", "weather": "clear", "payment_mode": "card", "cuisine": "Biryani", "distance_band": "0-2km"}
 rows = []
 for n, v in top_coef.items():
@@ -273,16 +284,19 @@ for n, v in top_coef.items():
             meaning = f"{v:+.2f} min relative to baseline category {cat} = {b}"
     rows.append({"feature": n, "coefficient": v, "meaning": meaning})
 rep.table(pd.DataFrame(rows), nd=3)
-rep.p("The dropped (baseline) categories are the alphabetically first levels: city Bengaluru, weather clear, payment card, cuisine Biryani, distance band 0-2km.")
+rep.p("In plain words: heavy rain adds about 14 minutes compared with clear weather, rain adds about 6, and each standard deviation of extra distance "
+      "adds about 11.5 minutes. The baseline (dropped) categories are the alphabetically first ones: city Bengaluru, weather clear, payment card, "
+      "cuisine Biryani, distance band 0-2km.")
 rep.h("4. Regularisation")
+rep.p("I tuned Ridge, Lasso and ElasticNet over 13 penalty strengths between 0.0001 and 100 (log-spaced), with 5-fold CV:")
 rep.table(reg_df)
-rep.p("CV RMSE along the alpha grid (13 log-spaced values, 1e-4 to 100):")
+rep.p("Average CV error for each penalty strength:")
 rep.table(alpha_curve)
-rep.p(f"At its chosen alpha, Lasso sets **{len(lasso_zero)}** coefficients exactly to zero: " + (", ".join(f"`{z}`" for z in lasso_zero) if lasso_zero else "none") +
-      ". A zeroed dummy means that category is no different from its baseline; a zeroed numeric feature adds nothing beyond the others "
-      "(the generator's delivery time does not depend on items, payment mode or city, and Lasso recovers exactly that).")
-rep.p("Why Lasso can and Ridge cannot: the L1 penalty |w| has a corner at zero, so for a small enough gradient the optimum sits exactly at w = 0; "
-      "the L2 penalty w-squared is smooth with zero slope at 0, so it only shrinks coefficients towards zero and never lands on it.")
+rep.p(f"With its best penalty, Lasso sets **{len(lasso_zero)}** coefficients to exactly zero: " + (", ".join(f"`{z}`" for z in lasso_zero) if lasso_zero else "none") +
+      ". A zeroed category means 'no different from the baseline category'; a zeroed number means the feature adds nothing once the others are known. "
+      "This matches how the data was made: in the generator, delivery time does not depend on items, payment mode or city, and Lasso found that on its own.")
+rep.p("Why Lasso can zero things out but Ridge cannot: Lasso's penalty |w| has a sharp corner at zero, so the best solution often lands exactly on zero. "
+      "Ridge's penalty w-squared is smooth and flat at zero, so it only shrinks coefficients towards zero and never quite reaches it.")
 rep.h("5. Tree ensembles")
 rep.table(pd.DataFrame([
     {"item": "Random forest", "value": "200 trees, min_samples_leaf=10, max_features=0.5, fitted on the 80% part of the training set"},
@@ -291,40 +305,45 @@ rep.table(pd.DataFrame([
     {"item": "Test R-squared (reporting figure only)", "value": f"{rf_test_r2:.4f}"},
     {"item": "XGBoost early stopping", "value": f"lr 0.05, depth 4, patience 50 on the ETA validation split -> best iteration **{best_iter}**"},
 ]))
-rep.p("OOB and validation R-squared are close, so the out-of-bag estimate is a trustworthy free validation for the forest.")
-rep.p("Top-5 random-forest importances by two methods:")
+rep.p("The out-of-bag score and the validation score are almost the same. So the forest's built-in out-of-bag estimate is a reliable, free check, "
+      "with no extra data needed.")
+rep.p("The five most important random-forest features, measured two ways:")
 rep.table(pd.DataFrame({"rank": range(1, 6), "impurity_feature": imp_imp.index[:5], "impurity": imp_imp.values[:5],
                         "permutation_feature": imp_perm.index[:5], "permutation_rmse_increase": imp_perm.values[:5]}))
-rep.p("They can disagree because impurity importance is computed on training data and inflates continuous, high-cardinality features "
-      "that offer many split points, while permutation importance measures the actual loss of accuracy on held-out data and shares credit between correlated features.")
+rep.p("The two lists can disagree. Impurity importance is measured on training data and favours continuous features with many possible split points. "
+      "Permutation importance shuffles one feature on held-out data and measures how much worse the predictions get, which is closer to 'how much does the model really need this?'.")
 rep.h("6. Validation protocol, tuning and experiment log")
-rep.p("Exhaustive grid search: kNN over k in {3,5,...,31} (and the regularisation grids). Randomised search: XGBoost, 24 sampled configurations, 5-fold CV. "
-      "`early_stopping_rounds` is used only in the single validation-split fit above, never inside a cross-validated estimator. "
-      "`data_version` = SHA-256 of `data/train.csv` = `" + data_version + "`.")
-rep.p("Randomised search, top 5 configurations:")
+rep.p("Two tuning methods were used. An **exhaustive grid search** tried every k for kNN (and every penalty for the regularised models). "
+      "A **randomised search** sampled 24 XGBoost settings, each scored with 5-fold CV. Early stopping was used only in the one validation-split fit above, "
+      "never inside cross-validation (XGBoost would crash there because the folds have no validation set). "
+      "Every run is logged with `data_version` = the SHA-256 fingerprint of `data/train.csv` = `" + data_version + "`, so anyone can confirm which data produced it.")
+rep.p("Randomised search, best 5 settings:")
 rep.table(rs_table.head(5))
-rep.p("Experiment log (`experiments/experiment_log.csv`; test columns filled only in the FINAL row):")
+rep.p("Full experiment log (`experiments/experiment_log.csv`). The test columns are empty everywhere except the FINAL row:")
 rep.table(log.drop(columns=["data_version", "params_json"]), nd=4)
-rep.p(f"Chosen model: **{best['model']}** (lowest mean CV RMSE, {best['cv_rmse_mean']:.4f}). It is refit on the full training set and scored once on test: "
+rep.p(f"The winner is **{best['model']}**, with the lowest average CV error ({best['cv_rmse_mean']:.4f}). I refitted it on the full training set and scored it once on test: "
       f"RMSE **{t_rmse:.3f}**, MAE **{t_mae:.3f}**, R-squared **{t_r2:.4f}**.")
+rep.p("It may seem surprising that a simple linear model beats XGBoost and the random forest. The reason is that delivery time in this data is mostly a "
+      "*sum* of effects (distance + weather + load + peak hour). A linear model captures that shape directly, while trees have to approximate straight lines with many small steps.")
 rep.h("7. Residual and segment analysis (test set)")
-rep.p(f"Residual (actual - predicted): mean **{res.mean():.3f}** min, standard deviation **{res.std(ddof=1):.3f}** min.")
+rep.p(f"Residual = actual minus predicted. On average it is **{res.mean():.3f}** min, so the model is not systematically early or late. "
+      f"Its standard deviation is **{res.std(ddof=1):.3f}** min.")
 rep.table(city_tab, nd=3)
-rep.p("Distance bands: short < 3 km, medium 3 to < 7 km, long >= 7 km (raw test `distance_km`; rows with missing distance are reported separately).")
+rep.p("Distance bands: short < 3 km, medium 3 to < 7 km, long >= 7 km. Orders with no recorded distance get their own row.")
 rep.table(band_tab, nd=3)
-rep.p(("The spread of errors **widens with distance**" if widening else "The spread of errors does **not** grow monotonically with distance in these bands") +
+rep.p(("The errors clearly **get wider as the distance grows**" if widening else "The spread of errors does **not** grow steadily with distance in these bands") +
       f" (residual SD {band_tab.resid_std.iloc[0]:.2f} -> {band_tab.resid_std.iloc[1]:.2f} -> {band_tab.resid_std.iloc[2]:.2f} min). "
-      "Longer trips carry more traffic uncertainty, so the estimate should be presented as a range whose width grows with distance "
-      "(e.g. 'arrives in 45-55 min' for short trips, a wider window for long ones) rather than as a single exact minute.")
-rep.p(f"In business language: a typical estimate is off by about **{t_mae:.1f} minutes** (MAE), and RMSE {t_rmse:.1f} min, "
-      f"versus {baseline_rmse:.1f} min if we quoted the average to everyone.")
-rep.p(f"Limitations: the model does not see the actual kitchen time or live traffic, so it is least reliable for long-distance orders and for orders "
-      f"whose distance is missing (RMSE {band_tab.rmse.iloc[-1]:.2f} min, because the median distance is imputed). "
-      "It is trained on four months of synthetic data and must be re-validated before use on new cities or seasons.")
+      "Long trips meet more traffic surprises. So instead of promising an exact minute, the app should show a range that widens with distance, "
+      "for example '45-55 min' for a short trip and a wider window for a long one.")
+rep.p(f"In everyday terms, a typical estimate is off by about **{t_mae:.1f} minutes** (MAE; RMSE {t_rmse:.1f} min). "
+      f"Quoting the same average time to everyone would be off by {baseline_rmse:.1f} min.")
+rep.p(f"Limitations: the model cannot see the real kitchen time or live traffic, so it is weakest on long trips. It is especially weak when the distance is missing "
+      f"(RMSE {band_tab.rmse.iloc[-1]:.2f} min, because it has to fall back on the median distance). It was trained on four months of synthetic data, "
+      "so it would need re-checking before use in a new city or season.")
 rep.h("8. Artefact")
-rep.p(f"`models/eta_pipeline.joblib` saved with `joblib.dump(..., compress=3)`: **{size_mb * 1000:.1f} KB** (< 25 MB). SHA-256: `{eta_hash}`. "
-      "It was reloaded and used to predict the first five rows of `data/test.csv`: " + ", ".join(f"{v:.2f}" for v in five) + " min.")
-rep.p("**Security note:** a joblib/pickle file can execute arbitrary code when loaded. Never load a model file from an untrusted source; "
-      "verify the SHA-256 above before loading.")
+rep.p(f"The final pipeline is saved as `models/eta_pipeline.joblib` with `joblib.dump(..., compress=3)`. It is **{size_mb * 1000:.1f} KB**, well under the 25 MB limit. "
+      f"SHA-256: `{eta_hash}`. As a check, I reloaded it and predicted the first five test orders: " + ", ".join(f"{v:.2f}" for v in five) + " min.")
+rep.p("**Security note:** a joblib/pickle file can run arbitrary code when it is loaded. Never load a model file from a source you do not trust, "
+      "and check the SHA-256 above before loading this one.")
 rep.save()
 print("PART B STAGE 1 DONE")

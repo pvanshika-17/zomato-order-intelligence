@@ -1,6 +1,8 @@
 # Part B Stage 3 - Neural-network challenger (PyTorch)
 
-Produced by `PYTHONPATH=. python scripts/partB_neural.py`. Inputs are the Stage 2 fitted `build_features` + preprocessing (taken from `models/cancel_pipeline.joblib`, full one-hot, converted to dense float32). 20% of the training set is held out as a stratified validation set (seed 42) for early stopping and threshold choice; the test set is used once for the final comparison.
+Every number here comes from `PYTHONPATH=. python scripts/partB_neural.py`. The question for this stage: can a neural network beat the Stage 2 tree model at predicting cancellations, and is it worth serving?
+
+To keep the comparison fair, the network sees exactly the same inputs as Stage 2. I reuse the fitted `build_features` and preprocessing from `models/cancel_pipeline.joblib` and convert the result to a dense float32 array. I hold out 20% of the training set as a validation set (stratified, seed 42) for early stopping and for choosing the network's cut-off. The test set is used once, for the final comparison.
 
 
 ## 1. Architecture
@@ -16,7 +18,9 @@ CancelMLP(
 )
 ```
 
-Input 35 -> Linear 64 -> BatchNorm -> ReLU -> Linear 32 -> BatchNorm -> ReLU -> Linear 1 (logit; no BN, no ReLU). All linear layers use He (Kaiming normal) initialisation with zero biases.
+The network is small on purpose: 35 inputs -> 64 units -> 32 units -> 1 output. Each hidden layer is Linear -> BatchNorm -> ReLU, with BatchNorm *before* the activation as the brief asks. The output layer is a plain Linear layer that produces a logit (a raw score that a sigmoid turns into a probability), so it has no BatchNorm and no ReLU. All linear layers start from He (Kaiming) initialisation, which suits ReLU networks, with zero biases.
+
+Parameter count, worked out by hand and checked against PyTorch:
 
 | part | parameters |
 |---|---|
@@ -28,12 +32,17 @@ Input 35 -> Linear 64 -> BatchNorm -> ReLU -> Linear 32 -> BatchNorm -> ReLU -> 
 | total by formula | 4,609 |
 | sum(p.numel() for p in model.parameters()) | 4,609 |
 
-The two counts are equal (asserted). BatchNorm running mean/variance are buffers, not trainable parameters, so they are not counted.
+Both totals match (asserted). A linear layer has inputs x outputs weights plus one bias per output; BatchNorm adds a scale and a shift per unit. BatchNorm's running mean and variance are stored too, but they are not trained, so they are not counted as parameters.
 
 
 ## 2. Training set-up
 
-`BCEWithLogitsLoss(pos_weight=14.277)` (negatives/positives in the training part) on the logit output; Adam (lr 1e-3, weight decay 1e-4); mini-batches of 256 with shuffling; each batch runs zero_grad -> forward -> loss -> backward -> step; evaluation inside `torch.no_grad()` with `model.eval()`. Scheduler: `ReduceLROnPlateau(mode='max', factor=0.5, patience=3)` on validation PR-AUC. Early stopping: patience 8, cap 60 epochs.
+- **Loss:** `BCEWithLogitsLoss` with `pos_weight=14.277` (normal orders / cancellations), so missing a cancellation hurts about 14x more. This is the network's way of handling the imbalance.
+- **Optimiser:** Adam, learning rate 0.001, small weight decay (1e-4).
+- **Batches:** 256 orders each, shuffled every epoch. For each batch the loop runs the five steps in order: zero the gradients -> forward pass -> compute the loss -> backward pass -> optimiser step.
+- **Evaluation:** `model.eval()` plus `torch.no_grad()`, so no gradients are tracked and BatchNorm uses its stored statistics.
+- **Scheduler:** `ReduceLROnPlateau` halves the learning rate if validation PR-AUC does not improve for 3 epochs.
+- **Early stopping:** stop if validation PR-AUC does not improve for 8 epochs (maximum 60 epochs), and keep the best weights.
 
 
 ## 3. Epoch log
@@ -55,14 +64,14 @@ The two counts are equal (asserted). BatchNorm running mean/variance are buffers
 | 13 | 0.88447 | 1.06950 | 0.28596 | 0.00050 | no improvement 7/8 |
 | 14 | 0.87773 | 1.08137 | 0.28099 | 0.00050 | no improvement 8/8 -> EARLY STOP |
 
-Best validation PR-AUC **0.3033** at epoch **6**; early stopping triggered at epoch **14** (patience exhausted). The `lr` column shows each halving by the scheduler.
+The best validation PR-AUC was **0.3033** at epoch **6**. After that the training loss kept falling but the validation score did not improve: the network had started to memorise the training orders. Early stopping kicked in at epoch **14** (patience ran out). In the `lr` column you can see the scheduler halving the learning rate once progress stalled.
 
-Checkpoint: `torch.save(model.state_dict(), 'models/cancel_mlp.pt')`, reloaded into a freshly constructed `CancelMLP`; maximum absolute difference of validation logits = **0.00e+00** (< 1e-6, asserted).
+I saved the best weights with `torch.save(model.state_dict(), 'models/cancel_mlp.pt')`, built a brand-new `CancelMLP` and loaded them back. The two models' validation outputs differ by at most **0.00e+00** (required < 1e-6, asserted), so the saved file really is the model.
 
 
 ## 4. Test-set comparison with the Stage 2 model
 
-Same test orders, same cost rule (INR 120 per missed cancellation, INR 15 per false flag). Each threshold is chosen without the test set: Stage 2 on training out-of-fold predictions (0.61), the MLP on the validation split (0.70).
+Both models are scored on the same test orders with the same rupee costs (INR 120 per missed cancellation, INR 15 per false alarm). Neither cut-off was chosen on test data: Stage 2's (0.61) came from training out-of-fold scores, and the network's (0.70) from the validation split.
 
 | model | threshold | threshold_chosen_on | pr_auc | recall | precision | cost_per_1000_INR |
 |---|---|---|---|---|---|---|
@@ -72,4 +81,4 @@ Same test orders, same cost rule (INR 120 per missed cancellation, INR 15 per fa
 
 ## 5. Recommendation
 
-Serve the XGBoost model. On the same test orders it matches or beats the MLP on PR-AUC (0.307 vs 0.253) and on operating cost (INR 5,242 vs 6,102 per 1,000 orders). It also gives exact, additive SHAP explanations that the operations team can read, trains in seconds on a CPU and needs no PyTorch runtime in the API. With only about 9,500 tabular training rows and about 600 positives, a neural network has no structural advantage here; keep the MLP as an offline challenger.
+My recommendation is to serve **XGBoost**. On the same test orders it beats the network on PR-AUC (0.307 vs 0.253) and on cost (INR 5,242 vs 6,102 per 1,000 orders). It is also easier to trust: SHAP explains every single prediction in a way operations can read, it trains in seconds on a normal CPU, and the API does not need PyTorch at all. With about 9,500 rows of tabular data and only about 600 cancellations, a neural network has no real advantage. I would keep it as an offline challenger and re-test it when more data arrives.

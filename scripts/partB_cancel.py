@@ -211,84 +211,99 @@ np.save("models/cancel_oof_proba.npy", oof)      # used by Part E (risk bands) -
 print(f"saved models/cancel_pipeline.joblib ({size_kb:.1f} KB) and models/cancel_threshold.json (threshold {best_thr})")
 
 # ================================================================ report
-rep.p("Produced by `PYTHONPATH=. python scripts/partB_cancel.py`, on the Part A split and the Stage 1 feature pipeline (`build_features` first, "
-      "`drop='first'` for logistic regression, full one-hot for trees). No choice uses the test set.")
+rep.p("Every number here comes from `PYTHONPATH=. python scripts/partB_cancel.py`. I reuse the Part A split and the same feature pipeline as Stage 1 "
+      "(`build_features` first; `drop='first'` encoding for logistic regression, full one-hot for trees). As before, the test set is never used to make a choice.")
 rep.h("1. Framing and imbalance diagnostics")
-rep.p("Positive class: `cancelled = 1` (the order is cancelled before delivery). Prediction is made at order time.")
+rep.p("The positive class is `cancelled = 1`, an order that gets cancelled before delivery. The model scores each order the moment it is placed, "
+      "so operations can call or message shaky customers before a rider is sent out.")
 rep.table(counts)
-rep.p(f"A 'never cancelled' dummy classifier reaches **{dummy_acc:.4f}** test accuracy while catching zero cancellations. "
-      f"The precision-recall AUC of a no-skill classifier equals the positive rate: **{noskill_prauc:.4f}**.")
-rep.p("Accuracy is dominated by the 93% majority class, so a useless model looks excellent; ROC-AUC also looks flattering because its "
-      "false-positive rate is divided by the huge number of negatives. Precision-recall AUC focuses on the rare positives and on how many flags "
-      "are wrong, which is exactly what the operations team pays for, so it is the headline metric.")
+rep.p(f"Only about 1 order in 15 is cancelled, and that makes the usual metrics misleading. A lazy model that always says 'not cancelled' scores "
+      f"**{dummy_acc:.4f}** accuracy while catching zero cancellations. A model that guesses at random gets a precision-recall AUC equal to the "
+      f"cancellation rate, **{noskill_prauc:.4f}**. That is the floor any real model has to beat.")
+rep.p("Accuracy looks great for a useless model because 93% of orders are fine anyway. ROC-AUC also flatters the model, because its false-positive rate is divided "
+      "by the huge number of normal orders. Precision-recall AUC looks only at how well we find the rare cancellations and how many of our flags are wrong, "
+      "which is exactly what the operations team pays for. So it is my main metric.")
 rep.h("2. Leakage audit with evidence")
-rep.p(f"A plain logistic regression trained **with** `refund_issued` and `delivery_time_min` reaches a test ROC-AUC of **{leak_auc:.4f}** - "
-      "suspiciously perfect. Both columns are recorded after the outcome: every cancelled order gets `refund_issued = 1`, and a delivery time "
-      "only exists once the order has been delivered. Neither is available at order time, so both are removed; everything below uses the leak-free set.")
-rep.p("Leakage register for the cancellation model (extends Stage 1):")
+rep.p(f"To show why some columns must go, I first trained a plain logistic regression **including** `refund_issued` and `delivery_time_min`. "
+      f"Its test ROC-AUC is **{leak_auc:.4f}**, almost perfect, which is a red flag. Both columns are only filled in *after* the outcome: every cancelled order "
+      "gets `refund_issued = 1`, and a delivery time exists only once the food has been delivered. At order time we know neither, so the model was "
+      "simply reading the answer. I removed both, and everything below uses the leak-free features.")
+rep.p("Leakage register for this model (it extends the Stage 1 register):")
 rep.table(pd.DataFrame([
     {"column": "order_id, customer_id", "decision": "excluded", "reason": "identifiers"},
-    {"column": "cancelled", "decision": "excluded (target)", "reason": "label"},
-    {"column": "refund_issued", "decision": "excluded", "reason": "set after the cancellation; equals 1 for every cancelled order (demonstrated above)"},
+    {"column": "cancelled", "decision": "excluded (target)", "reason": "this is what we are predicting"},
+    {"column": "refund_issued", "decision": "excluded", "reason": "set after the cancellation; it is 1 for every cancelled order (shown above)"},
     {"column": "delivery_time_min", "decision": "excluded", "reason": "only known after delivery; a cancelled order never has a real delivery time"},
-    {"column": "prep_time_min", "decision": "excluded", "reason": "actual kitchen time is measured after the order is placed - same decision as Stage 1; avg_prep_min used instead"},
-    {"column": "rider_load", "decision": "kept", "reason": "known to dispatch at order time - same decision as Stage 1"},
-    {"column": "is_value_outlier", "decision": "excluded", "reason": "Part A audit flag, not part of a live order"},
+    {"column": "prep_time_min", "decision": "excluded", "reason": "the real kitchen time is measured after the order is placed; same decision as Stage 1, avg_prep_min used instead"},
+    {"column": "rider_load", "decision": "kept", "reason": "dispatch knows it when the order comes in; same decision as Stage 1"},
+    {"column": "is_value_outlier", "decision": "excluded", "reason": "my Part A audit flag, not part of a live order"},
 ]))
 rep.h("3. Logistic regression")
-rep.p("Default settings (`max_iter` raised to 2000 only so the solver converges). At threshold 0.5:")
+rep.p("First, a logistic regression with default settings (I only raised `max_iter` to 2000 so the solver finishes). Confusion matrix at the usual 0.5 cut-off:")
 rep.table(pd.DataFrame(cm_lr, index=["actual 0", "actual 1"], columns=["pred 0", "pred 1"]).reset_index().rename(columns={"index": ""}))
 rep.table(pd.DataFrame([{"model": "logistic default", **m_lr}, {"model": "logistic class_weight=balanced", **m_lrw}]))
-rep.p(f"Hand check from the confusion-matrix cells: precision = TP/(TP+FP) = {tp}/{tp + fp} = {hand_p:.4f}, recall = TP/(TP+FN) = {tp}/{tp + fn} = {hand_r:.4f}, "
-      f"F1 = 2PR/(P+R) = {hand_f1:.4f}; all equal the scikit-learn values (asserted to 1e-12).")
-rep.p("Class predictions vs predicted probabilities for five test orders: `predict()` applies a fixed 0.5 cut, which almost never fires for a 6.5% event, "
-      "whereas `predict_proba()` keeps the ranking information we need for threshold tuning.")
+rep.p(f"To be sure I understand the metrics, I recomputed them by hand from the four cells. Precision = TP/(TP+FP) = {tp}/{tp + fp} = {hand_p:.4f}; "
+      f"recall = TP/(TP+FN) = {tp}/{tp + fn} = {hand_r:.4f}; F1 = 2PR/(P+R) = {hand_f1:.4f}. All three match scikit-learn exactly (checked with an assert).")
+rep.p("The default model is very cautious: at 0.5 it flags almost nobody, so it catches only a handful of cancellations. The table below shows why. "
+      "`predict()` applies a fixed 0.5 cut, which a 6.5% event rarely crosses, while `predict_proba()` keeps the actual risk scores. "
+      "Those scores are what I need to choose a better cut-off later.")
 rep.table(five)
-rep.p("Balanced class weights confusion matrix at 0.5:")
+rep.p("Next, the same model with balanced class weights, so each cancellation counts about 14 times as much as a normal order during training:")
 rep.table(pd.DataFrame(cm_lrw, index=["actual 0", "actual 1"], columns=["pred 0", "pred 1"]).reset_index().rename(columns={"index": ""}))
-rep.p("Class weighting trades precision for a large gain in recall: the model now flags many more orders, most of which would have completed.")
+rep.p("Recall jumps, because it now catches most cancellations, but precision drops: most flagged orders would have been fine. "
+      "That trade-off is the central question of this stage, and section 6 settles it with real rupee costs.")
 rep.h("4. Resampling inside the validation loop - five approaches")
-rep.p(f"Stratified 5-fold CV on the training set (`StratifiedKFold(5, shuffle=True, random_state=42)`, identical folds for all approaches). "
-      f"`scale_pos_weight` = negatives/positives = {spw:.3f}. Metrics at the default 0.5 cut for precision/recall/F1.")
-rep.p(f"SMOTE pipeline structure (`imblearn.pipeline.Pipeline`): `{smote_structure}`. The sampler only runs in `fit`, i.e. on the training "
-      "folds; the validation fold and the test set pass through `predict` without being resampled.")
+rep.p(f"I compared five ways of handling the imbalance with stratified 5-fold CV on the training set (`StratifiedKFold(5, shuffle=True, random_state=42)`), "
+      f"using exactly the same folds for all five so the comparison is fair. For XGBoost, `scale_pos_weight` = negatives/positives = {spw:.3f}. "
+      "Precision, recall and F1 are measured at the default 0.5 cut.")
+rep.p(f"SMOTE needs care. If you oversample before splitting, synthetic copies of a fold's cancellations leak into its own validation data and the score looks "
+      f"better than it really is. I avoided that by putting SMOTE inside an `imblearn` pipeline: `{smote_structure}`. The sampler only runs during `fit`, "
+      "on the training folds; the validation fold and the test set are never oversampled.")
 rep.table(cmp_df)
-rep.p(f"Best by mean CV precision-recall AUC: **{best_name}**. " +
-      (f"The gap to the runner-up ({gap:.4f}) is smaller than one fold standard deviation ({cmp_df.pr_auc_fold_std[0]:.4f}), so this is a near-tie "
-       "and the ranking could flip on another split; we still pick by the stated criterion." if near_tie else
-       f"The gap to the runner-up ({gap:.4f}) exceeds one fold standard deviation."))
+rep.p(f"By the stated rule (highest mean CV precision-recall AUC), the winner is **{best_name}**. " +
+      (f"Honestly, though, it is a near-tie: the gap to second place ({gap:.4f}) is smaller than the fold-to-fold variation ({cmp_df.pr_auc_fold_std[0]:.4f}), "
+       "so another random split could swap them. I still pick by the rule I set beforehand, rather than switching rules after seeing the results." if near_tie else
+       f"The gap to second place ({gap:.4f}) is bigger than the fold-to-fold variation, so the choice is clear."))
 rep.h("5. Interpretable tree and pruning")
 rep.table(pd.DataFrame([
     {"tree": f"unpruned (depth {full_depth})", "train_pr_auc": full_tr, "test_pr_auc": full_te, "gap": full_tr - full_te},
     {"tree": f"pruned {tree_gs.best_params_} (chosen by CV PR-AUC)", "train_pr_auc": pr_tr, "test_pr_auc": pr_te, "gap": pr_tr - pr_te},
 ]))
-rep.p("The unpruned tree memorises the training set (train PR-AUC near 1) and generalises badly; pruning closes most of the train-test gap and "
-      "improves the test figure.")
-rep.p(f"Root Gini impurity by hand: 1 - (p0^2 + p1^2) with p1 = {p1:.6f} -> **{root_hand:.10f}**; library `tree_.impurity[0]` = {root_lib:.10f} (asserted equal to 1e-9).")
-rep.p("Pruned tree rules (depth <= 4):")
+rep.p("The unpruned tree is a textbook case of overfitting. It memorises the training set perfectly (train PR-AUC 1.0) but does badly on new orders. "
+      "Limiting depth and leaf size (chosen by CV, not by the test set) almost closes the train-test gap and gives a much better test score.")
+rep.p(f"I also checked the root node's Gini impurity by hand: 1 - (p0^2 + p1^2), with a cancellation share p1 = {p1:.6f}, gives **{root_hand:.10f}**. "
+      f"The library reports {root_lib:.10f}, identical to 1e-9 (asserted).")
+rep.p("The pruned tree's rules can be read like a checklist (depth <= 4):")
 rep.code(tree_rules)
 rep.h("6. Threshold tuning by business cost")
-rep.p(f"Expected cost per 1,000 orders = 1000 x (120 x FN + 15 x FP) / n. Out-of-fold probabilities of **{best_name}** on the training set "
-      "(same 5 folds); thresholds 0.05 to 0.95 in steps of 0.01. Selected sweep rows:")
+rep.p("Here is where the business comes in. A missed cancellation wastes a rider trip (INR 120); a false alarm costs one confirmation call (INR 15). "
+      "So the expected cost per 1,000 orders is 1000 x (120 x missed + 15 x false alarms) / orders.")
+rep.p(f"I took **{best_name}**'s out-of-fold risk scores on the training set (same 5 folds) and tried every cut-off from 0.05 to 0.95 in steps of 0.01. A few rows of that sweep:")
 rep.table(sweep[sweep.threshold.isin(np.round(np.r_[0.05:0.96:0.05, best_thr], 2))].drop_duplicates())
-rep.p(f"Lowest training-OOF cost at threshold **{best_thr:.2f}** (saved in `models/cancel_threshold.json`). This fixed threshold is then applied to the test set:")
+rep.p(f"The cheapest cut-off is **{best_thr:.2f}**, saved in `models/cancel_threshold.json`. Only after fixing it did I apply it to the test set, next to the default 0.5:")
 rep.table(test_thr)
-rep.p(f"For reference on the test set: flagging nobody costs INR {cost_none:,.0f} per 1,000 orders, flagging everybody INR {cost_all:,.0f}. "
-      "A missed cancellation costs 8x a confirmation call, so for *calibrated* probabilities the break-even threshold would be 15/(120+15) = 0.11. "
-      "The XGBoost scores are not calibrated: `scale_pos_weight` re-weights positives about 14x and pushes every probability upwards, so the "
-      f"cost-optimal cut on this score scale is {best_thr:.2f}. That is why the threshold must be tuned on the model's own out-of-fold scores, never copied from theory. Test PR-AUC of the final model: {final_prauc:.4f} "
-      f"(ROC-AUC {final_roc:.4f}).")
+rep.p(f"For comparison on the test set: flagging nobody costs INR {cost_none:,.0f} per 1,000 orders, and flagging everyone costs INR {cost_all:,.0f}. "
+      "A missed cancellation costs 8 times a call, so with perfectly calibrated probabilities theory says the cut-off should be 15/(120+15) = 0.11. "
+      "But the XGBoost scores are not calibrated: `scale_pos_weight` makes the model treat each cancellation as about 14 orders, which pushes all scores upwards. "
+      f"On this score scale the cheapest cut-off is {best_thr:.2f}. That is why I tuned the threshold on the model's own scores instead of copying a formula. "
+      f"Final test PR-AUC: {final_prauc:.4f} (ROC-AUC {final_roc:.4f}).")
 rep.h("7. Explanation with SHAP (XGBoost, TreeExplainer)")
-rep.p("Global importance - top five features by mean |SHAP| on the test set (log-odds units):")
+rep.p("SHAP splits each prediction into contributions from each feature. Globally, these five features matter most (mean |SHAP| on the test set, in log-odds units):")
 rep.table(pd.DataFrame({"feature": glob.index, "mean_abs_shap": glob.values}))
-rep.p("Local explanations (raw output = log-odds margin from `predict(X, output_margin=True)`; base + sum(SHAP) asserted equal to it within 1e-4):")
+rep.p("Three individual orders: the riskiest, one in the middle, and the safest. For each, the starting point (base value) plus all the feature contributions "
+      "adds up exactly to the model's raw output, the log-odds from `predict(X, output_margin=True)`. I asserted this to within 1e-4.")
 rep.table(pd.DataFrame(shap_rows))
+rep.p("What an operations manager would read:")
+nice = {"rider_load": "the rider's current load", "distance_km": "the delivery distance", "order_value_inr": "the basket value",
+        "payment_mode_cod": "cash on delivery", "promo_used": "whether a promo was used", "distance_x_rain": "distance in the rain",
+        "weather_heavy_rain": "heavy rain", "payment_mode_upi": "UPI payment", "payment_mode_card": "card payment", "items": "the number of items"}
 for label, oid, pr, top, r in shap_text:
-    drivers = ", ".join(f"{n.replace('num__', '').replace('cat__', '')} ({'raises' if v > 0 else 'lowers'} risk)" for n, v in top.items())
-    rep.p(f"- **{label}** (order {oid}, P(cancel) = {pr:.3f}; {r.payment_mode}, {r.weather if isinstance(r.weather, str) else 'weather unknown'}, "
-          f"{r.distance_km} km, rider load {r.rider_load}, INR {r.order_value_inr:,.0f}): the main drivers are {drivers}.")
+    drivers = "; ".join(f"{nice.get(n.replace('num__', '').replace('cat__', ''), n.replace('num__', '').replace('cat__', ''))} "
+                        f"{'pushes the risk up' if v > 0 else 'pulls the risk down'}" for n, v in top.items())
+    rep.p(f"- **{label.capitalize()}** (order {oid}, risk score {pr:.3f}; {r.payment_mode.upper()}, {r.weather if isinstance(r.weather, str) else 'weather unknown'}, "
+          f"{(str(r.distance_km) + ' km') if pd.notna(r.distance_km) else 'distance not recorded'}, rider already has {r.rider_load:.0f} orders, INR {r.order_value_inr:,.0f}): {drivers}.")
 rep.h("8. Saved artefacts")
-rep.p(f"`models/cancel_pipeline.joblib` ({size_kb:.1f} KB, SHA-256 `{c_hash}`) = `build_features` -> preprocessing -> {best_name.split(' ', 1)[1]}, "
-      f"refit on the full training set. `models/cancel_threshold.json` holds threshold {best_thr:.2f}. Never load model files from untrusted sources.")
+rep.p(f"`models/cancel_pipeline.joblib` ({size_kb:.1f} KB, SHA-256 `{c_hash}`) contains the whole chain `build_features` -> preprocessing -> {best_name.split(' ', 1)[1]}, "
+      f"refitted on the full training set. `models/cancel_threshold.json` holds the cut-off {best_thr:.2f}. As with the ETA model, never load a model file from an untrusted source.")
 rep.save()
 print("PART B STAGE 2 DONE")

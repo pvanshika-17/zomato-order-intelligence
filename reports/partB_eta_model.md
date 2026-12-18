@@ -1,47 +1,63 @@
 # Part B Stage 1 - Delivery-time (ETA) regression
 
-Produced by `PYTHONPATH=. python scripts/partB_eta.py`. Data: `data/train.csv` (9,568 rows) and `data/test.csv` (2,392 rows) from Part A. Protocol: every choice (k, penalties, hyper-parameters, model family) is made with 5-fold CV on the training set (KFold, shuffle, seed 42) or the single ETA validation split; the test set is scored once for the chosen model.
+Every number here comes from `PYTHONPATH=. python scripts/partB_eta.py`, using the Part A split: `data/train.csv` (9,568 orders) and `data/test.csv` (2,392 orders).
+
+One rule runs through the whole stage. Every decision (which k, which penalty, which settings, which model) is made with 5-fold cross-validation on the training set or on one fixed validation split carved out of it. The test set is opened only once, at the very end, to score the single model I picked. That keeps the final number honest.
 
 
 ## 1. Problem framing
+
+The business wants to "show customers a delivery time they can trust". In ML terms that is a regression problem: for each order, predict `delivery_time_min` at the moment the customer checks out.
 
 | item | value |
 |---|---|
 | Business brief | Show customers a delivery time they can trust |
 | ML problem | Supervised regression: predict `delivery_time_min` (minutes from order to delivery) for each order at checkout |
-| Success metric | RMSE in minutes (penalises large misses, which hurt trust most); MAE and R-squared reported alongside |
+| Success metric | RMSE in minutes (punishes big misses more, and big misses are what destroy trust); MAE and R-squared shown too |
 | Baseline | predict the training-set mean (53.92 min) for every order |
 | Baseline test RMSE (reporting figure) | 14.750 min |
 | Success criterion | final test RMSE <= 70% of baseline, i.e. <= 10.325 min (a 30% reduction) |
 | Result (FINAL row of experiment log) | test RMSE 5.580 min = 62.2% below baseline -> **MEETS** the target |
 
+So the bar was to get under 10.32 minutes, and the final model reaches 5.58. That is well past the target.
+
 
 ## 2. Features, pipeline and leakage register
 
-`src/features.py::build_features(df, freq_counts)` (a) left-joins `restaurants.csv` (cuisine, rating, avg_prep_min, price_tier); (b) extracts the hour and `is_peak` (19-21 inclusive) from `order_ts`; (c) encodes the hour as `hour_sin`, `hour_cos`; (d) frequency-encodes `restaurant_id` as `rest_freq` by looking it up in `freq_counts` (absent id -> 0); (e) adds the interaction `distance_x_rain = distance_km x 1[rain or heavy_rain]` and the binned `distance_band` (0-2, 2-5, 5-10, 10+ km).
+All feature engineering lives in one function, `build_features(df, freq_counts)` in `src/features.py`. It:
 
-It is the first step of every saved pipeline as `FunctionTransformer(build_features, kw_args={'freq_counts': freq_counts})`, followed by a `ColumnTransformer` (median imputation + `StandardScaler` for numeric; most-frequent imputation + `OneHotEncoder(handle_unknown='ignore')` for categorical; `drop='first'` for linear/Ridge/Lasso/ElasticNet, full one-hot for trees and kNN). All statistics are learned inside `fit`, i.e. on training folds only. `freq_counts` is computed once from the whole training set: it uses no target, so it cannot leak the label, and it is frozen inside the pickled pipeline so serving never recomputes it from request data.
+- **(a)** joins each order to its restaurant (cuisine, rating, average prep time, price tier);
+- **(b)** pulls the hour out of the timestamp and adds an `is_peak` flag for 19:00-21:59;
+- **(c)** turns the hour into `hour_sin` and `hour_cos`, so the model knows 23:00 and 00:00 are neighbours, not 23 hours apart;
+- **(d)** adds `rest_freq`, how many training orders that restaurant had (0 for a restaurant never seen in training);
+- **(e)** adds `distance_x_rain` (distance multiplied by a rain flag, because rain hurts long trips more) and `distance_band` (0-2, 2-5, 5-10, 10+ km).
 
-Full-rank check (linear family): `np.linalg.matrix_rank(column_stack([ones, X]))` = **31**, `X.shape[1] + 1` = **31** -> full column rank.
+This function is the **first step of every saved pipeline**, wrapped as `FunctionTransformer(build_features, kw_args={'freq_counts': freq_counts})`. After it comes the usual preprocessing: fill gaps with the median (numbers) or the most common value (categories), scale the numbers, and one-hot encode the categories, ignoring categories never seen before. Linear models use `drop='first'` so the dummy columns are not redundant; tree models and kNN keep all of them.
 
-Leakage register (columns of `orders.csv` that are not model inputs):
+Why this design matters: every statistic (medians, scaling, categories) is learned only when the pipeline is fitted, so only from training data. The restaurant counts are computed once from the training set. They contain no information about the target, so they cannot leak it, and they are saved *inside* the pipeline file, so the live API uses exactly the same counts instead of recomputing them from incoming requests.
+
+Rank check for the linear models: the design matrix plus an intercept has rank **31**, and it has **31** columns, so it has full column rank and every coefficient can be estimated uniquely.
+
+Leakage register. These columns of `orders.csv` are **not** used as model inputs, and here is why:
 
 | column | decision | reason |
 |---|---|---|
-| order_id | excluded | identifier; carries no causal information, would let a model memorise rows |
-| customer_id | excluded | identifier (personal data); high-cardinality, no generalisation |
+| order_id | excluded | just an identifier; it would only let the model memorise rows |
+| customer_id | excluded | identifier and personal data; too many unique values to generalise |
 | restaurant_id | transformed | used only through the joined restaurant attributes and the training frequency count |
-| delivery_time_min | excluded (target) | the quantity being predicted |
-| cancelled | excluded | outcome recorded after the order; unknown when the ETA is shown |
-| refund_issued | excluded | recorded after the outcome (equals 1 for every cancellation) - pure leakage |
-| prep_time_min | excluded | the actual kitchen time is only measured once the food is ready, i.e. after the estimate is shown; the restaurant's historical `avg_prep_min` is used instead |
-| rider_load | kept | number of orders already assigned to the rider is known to the dispatch system at checkout |
-| is_value_outlier | excluded | Part A audit flag, a deterministic function of order_value_inr; not part of a live request |
+| delivery_time_min | excluded (target) | this is what we are predicting |
+| cancelled | excluded | an outcome recorded after the order; unknown when the ETA is shown |
+| refund_issued | excluded | recorded after the outcome (it is 1 for every cancellation), so pure leakage |
+| prep_time_min | excluded | the real kitchen time is only known once the food is ready, i.e. after the ETA is shown; I use the restaurant's usual `avg_prep_min` instead |
+| rider_load | kept | the dispatch system already knows how many orders the rider has when the customer checks out |
+| is_value_outlier | excluded | my own Part A audit flag; a live order would not have it |
+
+The `prep_time_min` decision costs some accuracy, because it is a strong predictor. But using it would mean the model relies on information it cannot have at checkout. It would look great offline and then fail in production.
 
 
 ## 3. Linear regression and k-nearest neighbours
 
-Mean 5-fold CV RMSE for every odd k (exhaustive grid search, features scaled):
+For kNN I tried every odd k from 3 to 31 with 5-fold cross-validation (features scaled first, because kNN works with distances):
 
 | k | mean_cv_rmse | std_cv_rmse |
 |---|---|---|
@@ -61,9 +77,9 @@ Mean 5-fold CV RMSE for every odd k (exhaustive grid search, features scaled):
 | 29 | 7.3665 | 0.2282 |
 | 31 | 7.3834 | 0.2278 |
 
-Chosen k = **15** (lowest mean CV RMSE).
+k = **15** gives the lowest average error. Smaller k overreacts to noisy neighbours; larger k smooths away real differences.
 
-Three largest linear-regression coefficients (numeric features are standardised, so a numeric coefficient is minutes per one standard deviation; a dummy coefficient is the difference in minutes from the dropped baseline category):
+The three biggest linear-regression coefficients are below. Numeric features are scaled, so their coefficient means 'minutes per one standard deviation'. For a category, the coefficient is the extra minutes compared with the dropped baseline category, not an absolute effect.
 
 | feature | coefficient | meaning |
 |---|---|---|
@@ -71,10 +87,12 @@ Three largest linear-regression coefficients (numeric features are standardised,
 | num__distance_km | 11.538 | +11.54 min per 1 SD increase |
 | cat__weather_rain | 5.960 | +5.96 min relative to baseline category weather = clear |
 
-The dropped (baseline) categories are the alphabetically first levels: city Bengaluru, weather clear, payment card, cuisine Biryani, distance band 0-2km.
+In plain words: heavy rain adds about 14 minutes compared with clear weather, rain adds about 6, and each standard deviation of extra distance adds about 11.5 minutes. The baseline (dropped) categories are the alphabetically first ones: city Bengaluru, weather clear, payment card, cuisine Biryani, distance band 0-2km.
 
 
 ## 4. Regularisation
+
+I tuned Ridge, Lasso and ElasticNet over 13 penalty strengths between 0.0001 and 100 (log-spaced), with 5-fold CV:
 
 | model | chosen | cv_rmse | zero_coefs | n_coefs |
 |---|---|---|---|---|
@@ -82,7 +100,7 @@ The dropped (baseline) categories are the alphabetically first levels: city Beng
 | lasso | {"alpha": 0.01} | 5.4138 | 10 | 30 |
 | elasticnet | {"alpha": 0.0031622776601683794, "l1_ratio": 0.8} | 5.4155 | 3 | 30 |
 
-CV RMSE along the alpha grid (13 log-spaced values, 1e-4 to 100):
+Average CV error for each penalty strength:
 
 | alpha | ridge_cv_rmse | lasso_cv_rmse |
 |---|---|---|
@@ -100,9 +118,9 @@ CV RMSE along the alpha grid (13 log-spaced values, 1e-4 to 100):
 | 31.6228 | 5.4267 | 14.5551 |
 | 100.0000 | 5.4808 | 14.5551 |
 
-At its chosen alpha, Lasso sets **10** coefficients exactly to zero: `num__items`, `num__rating`, `num__hour_sin`, `num__rest_freq`, `cat__city_Delhi`, `cat__city_Mumbai`, `cat__city_Pune`, `cat__payment_mode_cod`, `cat__payment_mode_wallet`, `cat__cuisine_Pizza`. A zeroed dummy means that category is no different from its baseline; a zeroed numeric feature adds nothing beyond the others (the generator's delivery time does not depend on items, payment mode or city, and Lasso recovers exactly that).
+With its best penalty, Lasso sets **10** coefficients to exactly zero: `num__items`, `num__rating`, `num__hour_sin`, `num__rest_freq`, `cat__city_Delhi`, `cat__city_Mumbai`, `cat__city_Pune`, `cat__payment_mode_cod`, `cat__payment_mode_wallet`, `cat__cuisine_Pizza`. A zeroed category means 'no different from the baseline category'; a zeroed number means the feature adds nothing once the others are known. This matches how the data was made: in the generator, delivery time does not depend on items, payment mode or city, and Lasso found that on its own.
 
-Why Lasso can and Ridge cannot: the L1 penalty |w| has a corner at zero, so for a small enough gradient the optimum sits exactly at w = 0; the L2 penalty w-squared is smooth with zero slope at 0, so it only shrinks coefficients towards zero and never lands on it.
+Why Lasso can zero things out but Ridge cannot: Lasso's penalty |w| has a sharp corner at zero, so the best solution often lands exactly on zero. Ridge's penalty w-squared is smooth and flat at zero, so it only shrinks coefficients towards zero and never quite reaches it.
 
 
 ## 5. Tree ensembles
@@ -115,9 +133,9 @@ Why Lasso can and Ridge cannot: the L1 penalty |w| has a corner at zero, so for 
 | Test R-squared (reporting figure only) | 0.8328 |
 | XGBoost early stopping | lr 0.05, depth 4, patience 50 on the ETA validation split -> best iteration **156** |
 
-OOB and validation R-squared are close, so the out-of-bag estimate is a trustworthy free validation for the forest.
+The out-of-bag score and the validation score are almost the same. So the forest's built-in out-of-bag estimate is a reliable, free check, with no extra data needed.
 
-Top-5 random-forest importances by two methods:
+The five most important random-forest features, measured two ways:
 
 | rank | impurity_feature | impurity | permutation_feature | permutation_rmse_increase |
 |---|---|---|---|---|
@@ -127,14 +145,14 @@ Top-5 random-forest importances by two methods:
 | 4 | cat__distance_band_10km+ | 0.0712 | num__rider_load | 0.5982 |
 | 5 | num__distance_x_rain | 0.0670 | num__is_peak | 0.4993 |
 
-They can disagree because impurity importance is computed on training data and inflates continuous, high-cardinality features that offer many split points, while permutation importance measures the actual loss of accuracy on held-out data and shares credit between correlated features.
+The two lists can disagree. Impurity importance is measured on training data and favours continuous features with many possible split points. Permutation importance shuffles one feature on held-out data and measures how much worse the predictions get, which is closer to 'how much does the model really need this?'.
 
 
 ## 6. Validation protocol, tuning and experiment log
 
-Exhaustive grid search: kNN over k in {3,5,...,31} (and the regularisation grids). Randomised search: XGBoost, 24 sampled configurations, 5-fold CV. `early_stopping_rounds` is used only in the single validation-split fit above, never inside a cross-validated estimator. `data_version` = SHA-256 of `data/train.csv` = `00e17bb4d25310fac693d2bebc54a64cba72cacb88742595b17b18d3ea43919d`.
+Two tuning methods were used. An **exhaustive grid search** tried every k for kNN (and every penalty for the regularised models). A **randomised search** sampled 24 XGBoost settings, each scored with 5-fold CV. Early stopping was used only in the one validation-split fit above, never inside cross-validation (XGBoost would crash there because the folds have no validation set). Every run is logged with `data_version` = the SHA-256 fingerprint of `data/train.csv` = `00e17bb4d25310fac693d2bebc54a64cba72cacb88742595b17b18d3ea43919d`, so anyone can confirm which data produced it.
 
-Randomised search, top 5 configurations:
+Randomised search, best 5 settings:
 
 | rank | cv_rmse | params |
 |---|---|---|
@@ -144,7 +162,7 @@ Randomised search, top 5 configurations:
 | 4 | 5.5564 | {"colsample_bytree": 0.618, "learning_rate": 0.0215, "max_depth": 4.0, "min_child_weight": 9.0, "n_estimators": 356.0, "reg_lambda": 0.7163, "subsample": 0.6102} |
 | 5 | 5.5579 | {"colsample_bytree": 0.9609, "learning_rate": 0.013, "max_depth": 5.0, "min_child_weight": 8.0, "n_estimators": 487.0, "reg_lambda": 1.2006, "subsample": 0.8347} |
 
-Experiment log (`experiments/experiment_log.csv`; test columns filled only in the FINAL row):
+Full experiment log (`experiments/experiment_log.csv`). The test columns are empty everywhere except the FINAL row:
 
 | run_id | model | cv_rmse_mean | cv_rmse_std | val_rmse | test_rmse | test_mae | test_r2 | notes |
 |---|---|---|---|---|---|---|---|---|
@@ -162,12 +180,14 @@ Experiment log (`experiments/experiment_log.csv`; test columns filled only in th
 | R12 | xgboost_random_top3 | 5.5425 | 0.1769 | 5.5349 |  |  |  | randomised search (24 configs), rank 3 |
 | FINAL | lasso | 5.4138 | 0.1691 | 5.4078 | 5.5805 | 4.1490 | 0.8568 | chosen by lowest cv_rmse_mean among 11 runs; refit on full training set; test used once |
 
-Chosen model: **lasso** (lowest mean CV RMSE, 5.4138). It is refit on the full training set and scored once on test: RMSE **5.580**, MAE **4.149**, R-squared **0.8568**.
+The winner is **lasso**, with the lowest average CV error (5.4138). I refitted it on the full training set and scored it once on test: RMSE **5.580**, MAE **4.149**, R-squared **0.8568**.
+
+It may seem surprising that a simple linear model beats XGBoost and the random forest. The reason is that delivery time in this data is mostly a *sum* of effects (distance + weather + load + peak hour). A linear model captures that shape directly, while trees have to approximate straight lines with many small steps.
 
 
 ## 7. Residual and segment analysis (test set)
 
-Residual (actual - predicted): mean **0.009** min, standard deviation **5.582** min.
+Residual = actual minus predicted. On average it is **0.009** min, so the model is not systematically early or late. Its standard deviation is **5.582** min.
 
 | city | orders | rmse | resid_mean | resid_std |
 |---|---|---|---|---|
@@ -177,7 +197,7 @@ Residual (actual - predicted): mean **0.009** min, standard deviation **5.582** 
 | Mumbai | 525 | 5.425 | 0.195 | 5.427 |
 | Pune | 473 | 6.258 | -0.290 | 6.258 |
 
-Distance bands: short < 3 km, medium 3 to < 7 km, long >= 7 km (raw test `distance_km`; rows with missing distance are reported separately).
+Distance bands: short < 3 km, medium 3 to < 7 km, long >= 7 km. Orders with no recorded distance get their own row.
 
 | band | orders | rmse | resid_mean | resid_std |
 |---|---|---|---|---|
@@ -186,15 +206,15 @@ Distance bands: short < 3 km, medium 3 to < 7 km, long >= 7 km (raw test `distan
 | long (>=7 km) | 331 | 6.311 | 0.250 | 6.316 |
 | distance missing | 91 | 14.165 | 1.516 | 14.162 |
 
-The spread of errors **widens with distance** (residual SD 4.35 -> 4.95 -> 6.32 min). Longer trips carry more traffic uncertainty, so the estimate should be presented as a range whose width grows with distance (e.g. 'arrives in 45-55 min' for short trips, a wider window for long ones) rather than as a single exact minute.
+The errors clearly **get wider as the distance grows** (residual SD 4.35 -> 4.95 -> 6.32 min). Long trips meet more traffic surprises. So instead of promising an exact minute, the app should show a range that widens with distance, for example '45-55 min' for a short trip and a wider window for a long one.
 
-In business language: a typical estimate is off by about **4.1 minutes** (MAE), and RMSE 5.6 min, versus 14.7 min if we quoted the average to everyone.
+In everyday terms, a typical estimate is off by about **4.1 minutes** (MAE; RMSE 5.6 min). Quoting the same average time to everyone would be off by 14.7 min.
 
-Limitations: the model does not see the actual kitchen time or live traffic, so it is least reliable for long-distance orders and for orders whose distance is missing (RMSE 14.17 min, because the median distance is imputed). It is trained on four months of synthetic data and must be re-validated before use on new cities or seasons.
+Limitations: the model cannot see the real kitchen time or live traffic, so it is weakest on long trips. It is especially weak when the distance is missing (RMSE 14.17 min, because it has to fall back on the median distance). It was trained on four months of synthetic data, so it would need re-checking before use in a new city or season.
 
 
 ## 8. Artefact
 
-`models/eta_pipeline.joblib` saved with `joblib.dump(..., compress=3)`: **3.6 KB** (< 25 MB). SHA-256: `f1fbab1f00a01c74b316efe12d5f27d677d6237bb8e9d43b389e091f0e16d652`. It was reloaded and used to predict the first five rows of `data/test.csv`: 50.09, 58.96, 57.55, 37.32, 58.09 min.
+The final pipeline is saved as `models/eta_pipeline.joblib` with `joblib.dump(..., compress=3)`. It is **3.6 KB**, well under the 25 MB limit. SHA-256: `f1fbab1f00a01c74b316efe12d5f27d677d6237bb8e9d43b389e091f0e16d652`. As a check, I reloaded it and predicted the first five test orders: 50.09, 58.96, 57.55, 37.32, 58.09 min.
 
-**Security note:** a joblib/pickle file can execute arbitrary code when loaded. Never load a model file from an untrusted source; verify the SHA-256 above before loading.
+**Security note:** a joblib/pickle file can run arbitrary code when it is loaded. Never load a model file from a source you do not trust, and check the SHA-256 above before loading this one.

@@ -151,43 +151,54 @@ xgb_row, nn_row = cmp_df.iloc[0], cmp_df.iloc[1]
 nn_wins = nn_row.cost_per_1000_INR < xgb_row.cost_per_1000_INR and nn_row.pr_auc > xgb_row.pr_auc
 
 # ================================================================ report
-rep.p("Produced by `PYTHONPATH=. python scripts/partB_neural.py`. Inputs are the Stage 2 fitted `build_features` + preprocessing "
-      "(taken from `models/cancel_pipeline.joblib`, full one-hot, converted to dense float32). 20% of the training set is held out as a "
-      "stratified validation set (seed 42) for early stopping and threshold choice; the test set is used once for the final comparison.")
+rep.p("Every number here comes from `PYTHONPATH=. python scripts/partB_neural.py`. The question for this stage: can a neural network beat the "
+      "Stage 2 tree model at predicting cancellations, and is it worth serving?")
+rep.p("To keep the comparison fair, the network sees exactly the same inputs as Stage 2. I reuse the fitted `build_features` and preprocessing from "
+      "`models/cancel_pipeline.joblib` and convert the result to a dense float32 array. I hold out 20% of the training set as a validation set "
+      "(stratified, seed 42) for early stopping and for choosing the network's cut-off. The test set is used once, for the final comparison.")
 rep.h("1. Architecture")
 rep.code(str(model))
-rep.p(f"Input {n_in} -> Linear 64 -> BatchNorm -> ReLU -> Linear 32 -> BatchNorm -> ReLU -> Linear 1 (logit; no BN, no ReLU). "
-      "All linear layers use He (Kaiming normal) initialisation with zero biases.")
+rep.p(f"The network is small on purpose: {n_in} inputs -> 64 units -> 32 units -> 1 output. Each hidden layer is Linear -> BatchNorm -> ReLU, "
+      "with BatchNorm *before* the activation as the brief asks. The output layer is a plain Linear layer that produces a logit (a raw score that a sigmoid "
+      "turns into a probability), so it has no BatchNorm and no ReLU. All linear layers start from He (Kaiming) initialisation, which suits ReLU networks, with zero biases.")
+rep.p("Parameter count, worked out by hand and checked against PyTorch:")
 rep.table(pd.DataFrame([
     {"part": f"Linear {n_in}->64", "parameters": n_in * 64 + 64}, {"part": "BatchNorm 64 (scale+shift)", "parameters": 128},
     {"part": "Linear 64->32", "parameters": 64 * 32 + 32}, {"part": "BatchNorm 32 (scale+shift)", "parameters": 64},
     {"part": "Linear 32->1", "parameters": 33}, {"part": "total by formula", "parameters": formula},
     {"part": "sum(p.numel() for p in model.parameters())", "parameters": counted}]))
-rep.p("The two counts are equal (asserted). BatchNorm running mean/variance are buffers, not trainable parameters, so they are not counted.")
+rep.p("Both totals match (asserted). A linear layer has inputs x outputs weights plus one bias per output; BatchNorm adds a scale and a shift per unit. "
+      "BatchNorm's running mean and variance are stored too, but they are not trained, so they are not counted as parameters.")
 rep.h("2. Training set-up")
-rep.p(f"`BCEWithLogitsLoss(pos_weight={float(pos_weight):.3f})` (negatives/positives in the training part) on the logit output; Adam (lr 1e-3, weight decay 1e-4); "
-      "mini-batches of 256 with shuffling; each batch runs zero_grad -> forward -> loss -> backward -> step; evaluation inside `torch.no_grad()` with `model.eval()`. "
-      f"Scheduler: `ReduceLROnPlateau(mode='max', factor=0.5, patience=3)` on validation PR-AUC. Early stopping: patience 8, cap 60 epochs.")
+rep.p(f"- **Loss:** `BCEWithLogitsLoss` with `pos_weight={float(pos_weight):.3f}` (normal orders / cancellations), so missing a cancellation hurts about 14x more. "
+      "This is the network's way of handling the imbalance.\n"
+      "- **Optimiser:** Adam, learning rate 0.001, small weight decay (1e-4).\n"
+      "- **Batches:** 256 orders each, shuffled every epoch. For each batch the loop runs the five steps in order: zero the gradients -> forward pass -> "
+      "compute the loss -> backward pass -> optimiser step.\n"
+      "- **Evaluation:** `model.eval()` plus `torch.no_grad()`, so no gradients are tracked and BatchNorm uses its stored statistics.\n"
+      "- **Scheduler:** `ReduceLROnPlateau` halves the learning rate if validation PR-AUC does not improve for 3 epochs.\n"
+      "- **Early stopping:** stop if validation PR-AUC does not improve for 8 epochs (maximum 60 epochs), and keep the best weights.")
 rep.h("3. Epoch log")
 rep.table(pd.DataFrame(rows), nd=5)
-rep.p(f"Best validation PR-AUC **{best_auc:.4f}** at epoch **{best_epoch}**; early stopping triggered at epoch **{stop_epoch}** "
-      f"({'patience exhausted' if stop_epoch < MAX_EPOCHS else 'epoch cap reached'}). The `lr` column shows each halving by the scheduler.")
-rep.p(f"Checkpoint: `torch.save(model.state_dict(), 'models/cancel_mlp.pt')`, reloaded into a freshly constructed `CancelMLP`; "
-      f"maximum absolute difference of validation logits = **{diff:.2e}** (< 1e-6, asserted).")
+rep.p(f"The best validation PR-AUC was **{best_auc:.4f}** at epoch **{best_epoch}**. After that the training loss kept falling but the validation score did not improve: "
+      f"the network had started to memorise the training orders. Early stopping kicked in at epoch **{stop_epoch}** "
+      f"({'patience ran out' if stop_epoch < MAX_EPOCHS else 'the 60-epoch cap was reached'}). In the `lr` column you can see the scheduler halving the learning rate once progress stalled.")
+rep.p(f"I saved the best weights with `torch.save(model.state_dict(), 'models/cancel_mlp.pt')`, built a brand-new `CancelMLP` and loaded them back. "
+      f"The two models' validation outputs differ by at most **{diff:.2e}** (required < 1e-6, asserted), so the saved file really is the model.")
 rep.h("4. Test-set comparison with the Stage 2 model")
-rep.p(f"Same test orders, same cost rule (INR 120 per missed cancellation, INR 15 per false flag). Each threshold is chosen without the test set: "
-      f"Stage 2 on training out-of-fold predictions ({thr_info['threshold']:.2f}), the MLP on the validation split ({nn_thr:.2f}).")
+rep.p(f"Both models are scored on the same test orders with the same rupee costs (INR 120 per missed cancellation, INR 15 per false alarm). Neither cut-off was chosen on test data: "
+      f"Stage 2's ({thr_info['threshold']:.2f}) came from training out-of-fold scores, and the network's ({nn_thr:.2f}) from the validation split.")
 rep.table(cmp_df)
 better = "MLP" if nn_wins else "XGBoost"
 rep.h("5. Recommendation")
 if nn_wins:
-    rep.p(f"Serve the MLP only if the gain is material: it lowers cost by INR {xgb_row.cost_per_1000_INR - nn_row.cost_per_1000_INR:,.0f} per 1,000 orders "
-          f"and lifts PR-AUC to {nn_row.pr_auc:.3f}. But XGBoost keeps exact SHAP explanations, trains in seconds and needs no PyTorch at serving time. "
-          "Given the near-equal scores and fold noise of about 0.03 PR-AUC, we keep XGBoost in production and the MLP as a monitored challenger.")
+    rep.p(f"The MLP lowers cost by INR {xgb_row.cost_per_1000_INR - nn_row.cost_per_1000_INR:,.0f} per 1,000 orders and lifts PR-AUC to {nn_row.pr_auc:.3f}. "
+          "But XGBoost keeps exact SHAP explanations, trains in seconds and needs no PyTorch in the API. Given fold noise of about 0.03 PR-AUC, "
+          "I would keep XGBoost in production and run the MLP as a monitored challenger.")
 else:
-    rep.p(f"Serve the XGBoost model. On the same test orders it matches or beats the MLP on PR-AUC ({xgb_row.pr_auc:.3f} vs {nn_row.pr_auc:.3f}) and on "
-          f"operating cost (INR {xgb_row.cost_per_1000_INR:,.0f} vs {nn_row.cost_per_1000_INR:,.0f} per 1,000 orders). It also gives exact, additive SHAP "
-          "explanations that the operations team can read, trains in seconds on a CPU and needs no PyTorch runtime in the API. With only about "
-          "9,500 tabular training rows and about 600 positives, a neural network has no structural advantage here; keep the MLP as an offline challenger.")
+    rep.p(f"My recommendation is to serve **XGBoost**. On the same test orders it beats the network on PR-AUC ({xgb_row.pr_auc:.3f} vs {nn_row.pr_auc:.3f}) "
+          f"and on cost (INR {xgb_row.cost_per_1000_INR:,.0f} vs {nn_row.cost_per_1000_INR:,.0f} per 1,000 orders). It is also easier to trust: SHAP explains "
+          "every single prediction in a way operations can read, it trains in seconds on a normal CPU, and the API does not need PyTorch at all. "
+          "With about 9,500 rows of tabular data and only about 600 cancellations, a neural network has no real advantage. I would keep it as an offline challenger and re-test it when more data arrives.")
 rep.save()
 print("PART B STAGE 3 DONE | recommended:", better)
