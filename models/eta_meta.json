@@ -1,0 +1,10 @@
+{
+ "model": "lasso",
+ "version": "eta-1.0.f1fbab1f",
+ "sha256": "f1fbab1f00a01c74b316efe12d5f27d677d6237bb8e9d43b389e091f0e16d652",
+ "test_rmse": 5.580491167092552,
+ "baseline_rmse": 14.749624085190185,
+ "params": {
+  "alpha": 0.01
+ }
+}
