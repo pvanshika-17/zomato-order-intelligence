@@ -1,0 +1,11 @@
+{
+ "threshold": 0.61,
+ "model": "(e) XGBoost, scale_pos_weight",
+ "chosen_on": "out-of-fold predicted probabilities on the training set (5-fold stratified, seed 42)",
+ "cost_fn_inr": 120,
+ "cost_fp_inr": 15,
+ "version": "cancel-1.0.57efbcd7",
+ "sha256": "57efbcd7638ef0a7da26e5b5fdae00a6b1fadb17f600c77183d4298f51934d85",
+ "test_pr_auc": 0.3066419227899262,
+ "train_positive_rate": 0.06542642140468227
+}
