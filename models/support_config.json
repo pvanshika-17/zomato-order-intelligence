@@ -1,0 +1,8 @@
+{
+ "retriever": "dense",
+ "threshold": 0.25,
+ "context_docs": 3,
+ "embedder": "TF-IDF char 3-5-gram (stand-in)",
+ "llm_backend": "stub",
+ "refusal": "I don't have information about that. Please contact support."
+}

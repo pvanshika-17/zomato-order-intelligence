@@ -1,0 +1,10 @@
+[
+ {"question": "Do you deliver to London?", "type": "near-domain"},
+ {"question": "Can I order alcohol along with my food?", "type": "near-domain"},
+ {"question": "Does every restaurant have a vegan menu?", "type": "near-domain"},
+ {"question": "Can I schedule an order for next Saturday evening?", "type": "near-domain"},
+ {"question": "What is the capital of France?", "type": "far-domain"},
+ {"question": "Who won the cricket world cup?", "type": "far-domain"},
+ {"question": "How do I bake sourdough bread at home?", "type": "far-domain"},
+ {"question": "What will the weather be like tomorrow?", "type": "far-domain"}
+]
