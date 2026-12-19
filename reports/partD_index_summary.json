@@ -1,0 +1,37 @@
+{
+ "embedder": "TF-IDF char 3-5-gram (stand-in)",
+ "dimension": 2200,
+ "unit_length_check": "passed",
+ "collection": "help_center",
+ "distance_space": "cosine",
+ "count": 18,
+ "max_text_chars": 130,
+ "max_indexed_chars": 142,
+ "chunks_per_doc_text": [
+  1
+ ],
+ "chunks_per_doc_indexed": [
+  1
+ ],
+ "filtered_query": "how long does a refund take",
+ "filter": {
+  "category": "RF"
+ },
+ "filtered_results": [
+  {
+   "id": "ZPOL-RF-01",
+   "similarity": 0.2186,
+   "category": "RF"
+  },
+  {
+   "id": "ZPOL-RF-03",
+   "similarity": 0.2102,
+   "category": "RF"
+  },
+  {
+   "id": "ZPOL-RF-02",
+   "similarity": 0.1484,
+   "category": "RF"
+  }
+ ]
+}
